@@ -1,0 +1,14 @@
+# Build artifacts, compiled modules & vendor images (NEVER commit!)
+*.ko
+*.o
+*.dtb
+*.img
+*.cpio.gz
+Image
+Image.gz
+artifacts/
+build/
+logs/
+*.log
+.DS_Store
+Thumbs.db

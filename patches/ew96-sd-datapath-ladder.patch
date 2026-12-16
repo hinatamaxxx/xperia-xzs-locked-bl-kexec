@@ -1,0 +1,573 @@
+--- a/arch/arm64/kernel/boot_marker.c
++++ b/arch/arm64/kernel/boot_marker.c
+@@ -11,6 +11,10 @@
+ #include <linux/string.h>
+ 
+ static u64 __iomem *bm_base;
++/* EW96: SD data-path trace, word 0 = (run << 32) | "SDTR" */
++#define BM_SDT_WORD	0x180	/* bm_fn_base word -> pmsg +0xE00 */
++#define BM_SDT_WORDS	64
++#define BM_SDT_MAGIC	0x53445452ULL
+ static u64 __iomem *bm_fn_base;
+ static void __iomem *bm_wdt_base;
+ static u32 bm_run;
+@@ -40,12 +44,22 @@
+ 		return;
+ 	}
+ 	bm_run = (u32)(hdr >> 32);
+-	bm_fn_base = (u64 __iomem *)early_ioremap(0xa7fff200UL, 0x600);
++	/* EW96: map to the end of the pmsg page so +0xE00..+0xFFF is reachable */
++	bm_fn_base = (u64 __iomem *)early_ioremap(0xa7fff200UL, 0xe00);
+ 	bm_wdt_base = early_ioremap(0x09830000UL, 0x100);
+ 	if (bm_fn_base) {
+ 		writeq(0xdead0400ULL, bm_fn_base + 20);
+ 		writeq(0xdead0500ULL, bm_fn_base + 21);
+ 		writeq(0xdead0600ULL, bm_fn_base + 22);
++		{
++			unsigned int i;
++
++			/* EW96 SD data-path trace area, pmsg +0xE00 (64 words) */
++			for (i = 1; i < BM_SDT_WORDS; i++)
++				writeq(0, bm_fn_base + BM_SDT_WORD + i);
++			writeq(((u64)bm_run << 32) | BM_SDT_MAGIC,
++			       bm_fn_base + BM_SDT_WORD);
++		}
+ 	}
+ 	if (bm_wdt_base && bm_fn_base) {
+ 		u32 en_before = readl(bm_wdt_base + 0x08);
+@@ -119,6 +133,13 @@
+ 	writeq((u64)val, bm_fn_base + 16 + idx);
+ }
+ 
++void boot_marker_sdt(unsigned int idx, unsigned long val)
++{
++	if (!bm_fn_base || idx == 0 || idx >= BM_SDT_WORDS)
++		return;
++	writeq((u64)val, bm_fn_base + BM_SDT_WORD + idx);
++}
++
+ static u32 bm_log_pos;
+ static u32 bm_freeze_start;
+ static int bm_freeze_armed;
+--- a/drivers/mmc/core/core.c
++++ b/drivers/mmc/core/core.c
+@@ -896,6 +896,56 @@
+  *	MMC drivers should call this function when they have completed
+  *	their processing of a request.
+  */
++/* EW96: record SD request errors after the bring-up ladder finished */
++int mmc_kexec_sdt_armed;
++void (*mmc_kexec_sdt_snap)(struct mmc_host *host, u64 *hw, u64 *g1,
++			   u64 *g2, u32 *intmask);
++EXPORT_SYMBOL(mmc_kexec_sdt_snap);
++static u32 mmc_sdt_err_cnt, mmc_sdt_ok_cnt;
++
++static void mmc_kexec_sdt_rec(struct mmc_host *host, struct mmc_request *mrq,
++			      unsigned int base, u64 tag)
++{
++	struct mmc_command *cmd = mrq->cmd;
++	int cerr = cmd->error;
++	int derr = mrq->data ? mrq->data->error : 0;
++	int serr = mrq->stop ? mrq->stop->error : 0;
++	int berr = mrq->sbc ? mrq->sbc->error : 0;
++	u64 hw = 0, g1 = 0, g2 = 0;
++	u32 im = 0;
++
++	if (mmc_kexec_sdt_snap)
++		mmc_kexec_sdt_snap(host, &hw, &g1, &g2, &im);
++	boot_marker_sdt(base, (tag << 56) |
++		((u64)(cmd->opcode & 0xff) << 48) | ((u64)(u8)-cerr << 40) |
++		((u64)(u8)-derr << 32) | ((u64)(u8)-(serr ? serr : berr) << 24) |
++		(jiffies_to_msecs(jiffies) & 0xffffff));
++	boot_marker_sdt(base + 1, ((u64)cmd->arg << 32) | host->ios.clock);
++	boot_marker_sdt(base + 2, ((u64)im << 32) |
++		((u64)(host->ios.timing & 0xff) << 24) |
++		((u64)(host->ios.bus_width & 0xff) << 16) |
++		((u64)(host->ios.signal_voltage & 0xff) << 8) |
++		(host->ios.power_mode & 0xff));
++	boot_marker_sdt(base + 3, hw);
++	boot_marker_sdt(base + 4, g1);
++}
++
++static void mmc_kexec_sdt_done(struct mmc_host *host, struct mmc_request *mrq)
++{
++	if (!mmc_kexec_sdt_armed || (host->caps & MMC_CAP_NONREMOVABLE))
++		return;
++	if (mrq->cmd->error || (mrq->data && mrq->data->error) ||
++	    (mrq->stop && mrq->stop->error) || (mrq->sbc && mrq->sbc->error)) {
++		mmc_sdt_err_cnt++;
++		if (mmc_sdt_err_cnt == 1)
++			mmc_kexec_sdt_rec(host, mrq, 4, 0xE1);
++		mmc_kexec_sdt_rec(host, mrq, 9, 0xE2);
++	} else {
++		mmc_sdt_ok_cnt++;
++	}
++	boot_marker_sdt(14, ((u64)mmc_sdt_err_cnt << 32) | mmc_sdt_ok_cnt);
++}
++
+ void mmc_request_done(struct mmc_host *host, struct mmc_request *mrq)
+ {
+ 	struct mmc_command *cmd = mrq->cmd;
+@@ -904,6 +954,8 @@
+ 	ktime_t diff;
+ #endif
+ 
++	mmc_kexec_sdt_done(host, mrq);
++
+ 	if (host->clk_scaling.is_busy_started)
+ 		mmc_clk_scaling_stop_busy(host, true);
+ 
+--- a/drivers/mmc/core/core.h
++++ b/drivers/mmc/core/core.h
+@@ -35,6 +35,7 @@
+ u32 mmc_select_voltage(struct mmc_host *host, u32 ocr);
+ int mmc_set_signal_voltage(struct mmc_host *host, int signal_voltage, u32 ocr);
+ int __mmc_set_signal_voltage(struct mmc_host *host, int signal_voltage);
++extern int mmc_kexec_sdt_armed;
+ void mmc_set_timing(struct mmc_host *host, unsigned int timing);
+ void mmc_set_driver_type(struct mmc_host *host, unsigned int drv_type);
+ void mmc_power_up(struct mmc_host *host, u32 ocr);
+--- a/drivers/mmc/core/sd.c
++++ b/drivers/mmc/core/sd.c
+@@ -21,6 +21,8 @@
+ #include <linux/stat.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/boot_marker.h>
++#include <linux/scatterlist.h>
++#include <linux/ktime.h>
+ 
+ #include <linux/mmc/host.h>
+ #include <linux/mmc/card.h>
+@@ -1001,6 +1003,268 @@
+ }
+ 
+ /*
++ * EW96: SD bring-up ladder for the kexec boot.
++ *
++ * The first kernel leaves the card powered in UHS mode with 1.8 V
++ * signalling (no power cycle happens across kexec: the second kernel's
++ * SDHCI regulator handles are deferred and never touched).  CMD0 keeps the
++ * card at 1.8 V, so ACMD41 returns S18A = 0 and the core takes the 3.3 V
++ * path, while the host pad is configured for 3 V.  Identification and the
++ * SCR/switch reads at 400 kHz work; the first command after the clock was
++ * raised (ACMD6) timed out in trials #53 and #57.
++ *
++ * Every step reads sector 0 with CMD17 and records the result in pmsg
++ * +0xE00 (word 16 + 5 * (step - 1)).  The faster settings are kept only if
++ * their own read succeeded; otherwise the ladder falls back to the slower,
++ * already verified setting.  Nothing is written to the card.
++ */
++#define SDT_STEP_BASE	16
++#define SDT_STEP_WORDS	5
++#define SDT_NA		0x7f
++
++static unsigned int sd_kexec_runs;
++
++static void sd_kexec_snap(struct mmc_host *host, u64 *hw, u64 *g1, u64 *g2)
++{
++	u32 im = 0;
++
++	*hw = 0;
++	*g1 = 0;
++	*g2 = 0;
++	if (!mmc_kexec_sdt_snap)
++		return;
++	mmc_host_clk_hold(host);
++	mmc_kexec_sdt_snap(host, hw, g1, g2, &im);
++	mmc_host_clk_release(host);
++}
++
++/* Bring the card back to the transfer state; returns flag bits. */
++static unsigned int sd_kexec_to_tran(struct mmc_card *card)
++{
++	struct mmc_command stop = {0};
++	u32 status = 0;
++	unsigned int fl = 0;
++
++	if (mmc_send_status(card, &status)) {
++		fl |= 0x10;
++	} else if (R1_CURRENT_STATE(status) == R1_STATE_TRAN) {
++		return 0;
++	}
++	stop.opcode = MMC_STOP_TRANSMISSION;
++	stop.arg = 0;
++	stop.flags = MMC_RSP_R1B | MMC_CMD_AC;
++	mmc_wait_for_cmd(card->host, &stop, 0);
++	fl |= 0x20;
++	if (mmc_send_status(card, &status) ||
++	    R1_CURRENT_STATE(status) != R1_STATE_TRAN)
++		fl |= 0x40;
++	return fl;
++}
++
++/* Read sector 0; 0 means the read completed with the 55AA signature. */
++static int sd_kexec_probe(struct mmc_card *card, unsigned int step, bool rec)
++{
++	struct mmc_host *host = card->host;
++	struct mmc_request mrq = {NULL};
++	struct mmc_command cmd = {0};
++	struct mmc_data data = {0};
++	struct scatterlist sg;
++	struct mmc_ios *ios = &host->ios;
++	unsigned int fl;
++	u64 hw, g1, g2;
++	ktime_t t0;
++	u32 us;
++	u8 *buf;
++	int cerr, derr, ret;
++
++	buf = kzalloc(512, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++	fl = sd_kexec_to_tran(card);
++
++	cmd.opcode = MMC_READ_SINGLE_BLOCK;
++	cmd.arg = 0;
++	cmd.flags = MMC_RSP_SPI_R1 | MMC_RSP_R1 | MMC_CMD_ADTC;
++	data.blksz = 512;
++	data.blocks = 1;
++	data.flags = MMC_DATA_READ;
++	data.sg = &sg;
++	data.sg_len = 1;
++	sg_init_one(&sg, buf, 512);
++	mmc_set_data_timeout(&data, card);
++	mrq.cmd = &cmd;
++	mrq.data = &data;
++
++	t0 = ktime_get();
++	mmc_wait_for_req(host, &mrq);
++	us = (u32)ktime_to_us(ktime_sub(ktime_get(), t0));
++	cerr = cmd.error;
++	derr = data.error;
++	if (!cerr && !derr && buf[510] == 0x55 && buf[511] == 0xaa) {
++		fl |= 0x01;
++		ret = 0;
++	} else {
++		ret = cerr ? cerr : (derr ? derr : -EILSEQ);
++		fl |= sd_kexec_to_tran(card) ? 0x02 : 0;
++	}
++	if (rec && step >= 1 && step <= 8) {
++		unsigned int b = SDT_STEP_BASE + (step - 1) * SDT_STEP_WORDS;
++
++		sd_kexec_snap(host, &hw, &g1, &g2);
++		boot_marker_sdt(b, ((0xB0ULL | step) << 56) |
++			((u64)(u8)-cerr << 48) | ((u64)(u8)-derr << 40) |
++			((u64)(fl & 0xff) << 32) | ios->clock);
++		boot_marker_sdt(b + 1, ((0xC0ULL | step) << 56) |
++			((u64)(ios->timing & 0xff) << 48) |
++			((u64)(ios->bus_width & 0xff) << 40) |
++			((u64)(ios->signal_voltage & 0xff) << 32) | us);
++		boot_marker_sdt(b + 2, hw);
++		boot_marker_sdt(b + 3, g1);
++		boot_marker_sdt(b + 4, g2);
++	}
++	pr_info("%s: kexec-sdt step %u clk %u w %u t %u sv %u cmd %d data %d fl %x %uus\n",
++		mmc_hostname(host), step, ios->clock, ios->bus_width,
++		ios->timing, ios->signal_voltage, cerr, derr, fl, us);
++	kfree(buf);
++	return ret;
++}
++
++/* Host-side signalling change only (no CMD11), clock gated as for CMD11. */
++static int sd_kexec_set_sv(struct mmc_host *host, int sv)
++{
++	u32 clock;
++	int err;
++
++	mmc_host_clk_hold(host);
++	host->card_clock_off = true;
++	clock = host->ios.clock;
++	host->ios.clock = 0;
++	mmc_set_ios(host);
++	err = __mmc_set_signal_voltage(host, sv);
++	mmc_delay(10);
++	host->ios.clock = clock;
++	mmc_set_ios(host);
++	host->card_clock_off = false;
++	mmc_delay(5);
++	mmc_host_clk_release(host);
++	return err;
++}
++
++static void sd_kexec_ladder(struct mmc_host *host, struct mmc_card *card,
++			    u32 rocr)
++{
++	bool rec = (++sd_kexec_runs == 1);
++	int v18rc = SDT_NA, w4rc = SDT_NA, hsrc = SDT_NA, r;
++	unsigned int fstep = 1;
++	bool v18 = false, v18cond;
++
++	mmc_kexec_sdt_armed = 0;
++	v18cond = mmc_host_uhs(host) && !(rocr & SD_ROCR_S18A) &&
++		(card->sw_caps.sd3_bus_mode & (SD_MODE_UHS_SDR50 |
++			SD_MODE_UHS_SDR104 | SD_MODE_UHS_DDR50)) &&
++		host->ios.signal_voltage != MMC_SIGNAL_VOLTAGE_180;
++	boot_marker_sdt(1, ((u64)rocr << 32) |
++		((u64)(card->sw_caps.sd3_bus_mode & 0xff) << 24) |
++		((u64)((host->caps >> 15) & 0x1f) << 16) |
++		((u64)((card->sw_caps.hs_max_dtr ? 0x01 : 0) |
++		       (card->scr.sda_spec3 ? 0x02 : 0) |
++		       (v18cond ? 0x04 : 0) |
++		       ((card->scr.bus_widths & SD_SCR_BUS_WIDTH_4) ? 0x08 : 0) |
++		       ((host->caps & MMC_CAP_4_BIT_DATA) ? 0x10 : 0) |
++		       ((host->caps & MMC_CAP_SD_HIGHSPEED) ? 0x20 : 0)) << 8) |
++		(sd_kexec_runs & 0xff));
++
++	/* 1: baseline at the identification clock, 1-bit, host as set up */
++	r = sd_kexec_probe(card, 1, rec);
++
++	/* 2: card kept 1.8 V signalling; move the host (pad) to 1.8 V too */
++	if (v18cond) {
++		v18rc = sd_kexec_set_sv(host, MMC_SIGNAL_VOLTAGE_180);
++		if (!v18rc) {
++			r = sd_kexec_probe(card, 2, rec);
++			if (!r) {
++				v18 = true;
++				fstep = 2;
++			} else {
++				sd_kexec_set_sv(host, MMC_SIGNAL_VOLTAGE_330);
++			}
++		}
++	}
++
++	/* 3: 4-bit bus at the identification clock */
++	if ((host->caps & MMC_CAP_4_BIT_DATA) &&
++	    (card->scr.bus_widths & SD_SCR_BUS_WIDTH_4)) {
++		w4rc = mmc_app_set_bus_width(card, MMC_BUS_WIDTH_4);
++		if (!w4rc) {
++			mmc_set_bus_width(host, MMC_BUS_WIDTH_4);
++			r = sd_kexec_probe(card, 3, rec);
++			if (!r) {
++				fstep = 3;
++			} else {
++				mmc_app_set_bus_width(card, MMC_BUS_WIDTH_1);
++				mmc_set_bus_width(host, MMC_BUS_WIDTH_1);
++				sd_kexec_probe(card, 8, rec);
++			}
++		}
++	}
++
++	/* 4: 25 MHz default speed (SDR12 when signalling at 1.8 V) */
++	mmc_set_timing(host, v18 ? MMC_TIMING_UHS_SDR12 : MMC_TIMING_LEGACY);
++	mmc_set_clock(host, 25000000);
++	r = sd_kexec_probe(card, 4, rec);
++	if (r)
++		goto slow;
++	fstep = 4;
++
++	/* 5: high speed (SDR25 at 1.8 V), 50 MHz */
++	hsrc = mmc_sd_switch_hs(card);
++	if (hsrc > 0) {
++		mmc_set_timing(host, v18 ? MMC_TIMING_UHS_SDR25 :
++			       MMC_TIMING_SD_HS);
++		mmc_set_clock(host, 50000000);
++		r = sd_kexec_probe(card, 5, rec);
++		if (!r) {
++			fstep = 5;
++			goto done;
++		}
++		mmc_set_clock(host, 25000000);
++	}
++	if (hsrc != 0) {
++		/* 6: 25 MHz again after the high-speed attempt */
++		r = sd_kexec_probe(card, 6, rec);
++		if (!r) {
++			fstep = 6;
++			goto done;
++		}
++		goto slow;
++	}
++	goto done;
++
++slow:
++	/* 7: back to the identification clock that worked in every trial */
++	mmc_set_clock(host, 400000);
++	r = sd_kexec_probe(card, 7, rec);
++	fstep = 7;
++done:
++	boot_marker_sdt(2, (0xA2ULL << 56) | ((u64)(u8)v18rc << 48) |
++		((u64)(u8)w4rc << 40) | ((u64)(u8)hsrc << 32) |
++		((u64)(fstep & 0xff) << 24) |
++		((u64)(host->ios.bus_width & 0xff) << 16) |
++		((u64)(host->ios.timing & 0xff) << 8) |
++		(host->ios.signal_voltage & 0xff));
++	boot_marker_sdt(3, (0xA3ULL << 56) | ((u64)(u8)-r << 48) |
++		((u64)(v18 ? 1 : 0) << 40) | host->ios.clock);
++	sd_kexec_trace(host, 0x2a, r);
++	pr_info("%s: kexec-sdt final step %u clk %u w %u t %u sv %u r %d (v18 %d w4 %d hs %d)\n",
++		mmc_hostname(host), fstep, host->ios.clock, host->ios.bus_width,
++		host->ios.timing, host->ios.signal_voltage, r, v18rc, w4rc,
++		hsrc);
++	card->clk_scaling_highest = host->ios.clock;
++	card->clk_scaling_lowest = host->f_min;
++	mmc_kexec_sdt_armed = 1;
++}
++
++/*
+  * Handle the detection and initialisation of a card.
+  *
+  * In the case of a resume, "oldcard" will contain the card
+@@ -1088,6 +1352,10 @@
+ 		sd_kexec_trace(host, 0x26, err);
+ 		if (err)
+ 			goto free_card;
++	} else if (!(host->caps & MMC_CAP_NONREMOVABLE)) {
++		/* EW96: kexec SD bring-up ladder (see sd_kexec_ladder) */
++		sd_kexec_ladder(host, card, rocr);
++		return 0;
+ 	} else {
+ 		/*
+ 		 * Attempt to change to high-speed (if supported)
+--- a/drivers/mmc/host/sdhci.c
++++ b/drivers/mmc/host/sdhci.c
+@@ -3258,6 +3258,8 @@
+ 	}
+ 
+ 	intmask = sdhci_readl(host, SDHCI_INT_STATUS);
++	if (intmask != 0xffffffff && (intmask & SDHCI_INT_ERROR_MASK))
++		host->kexec_err_intmask = intmask;
+ 	if (!intmask || intmask == 0xffffffff) {
+ 		result = IRQ_NONE;
+ 		goto out;
+--- a/drivers/mmc/host/sdhci-msm.c
++++ b/drivers/mmc/host/sdhci-msm.c
+@@ -22,6 +22,11 @@
+ 
+ #include <linux/module.h>
+ #include <linux/boot_marker.h>
++
++/* EW96: counters used before the trace helpers are defined */
++static u32 ew96_rt_susp, ew96_rt_res, ew96_gate;
++struct sdhci_host;
++static void sdhci_msm_ew96_cnt(struct sdhci_host *host);
+ #include <linux/mmc/host.h>
+ #include <linux/mmc/card.h>
+ #include <linux/mmc/sdio_func.h>
+@@ -2869,6 +2874,8 @@
+ 	bool curr_pwrsave;
+ 
+ 	if (!clock) {
++		ew96_gate++;
++		sdhci_msm_ew96_cnt(host);
+ 		/*
+ 		 * disable pwrsave to ensure clock is not auto-gated until
+ 		 * the rate is >400KHz (initialization complete).
+@@ -3952,6 +3959,48 @@
+ 	return true;
+ }
+ 
++/* EW96: SD data-path trace helpers (pmsg +0xE00 words 15 and snapshots) */
++static void __iomem *ew96_gcc_sdcc2;	/* GCC 0x314000: SDCC2 CBCR/RCGR */
++static void __iomem *ew96_gcc_pll0;	/* GCC 0x300000: GPLL0_MODE */
++
++static void sdhci_msm_ew96_cnt(struct sdhci_host *host)
++{
++	if (host->mmc->caps & MMC_CAP_NONREMOVABLE)
++		return;
++	boot_marker_sdt(15, ((u64)(ew96_rt_susp & 0xffff) << 48) |
++		((u64)(ew96_rt_res & 0xffff) << 32) | ew96_gate);
++}
++
++static void sdhci_msm_ew96_snap(struct mmc_host *mmc, u64 *hw, u64 *g1,
++				u64 *g2, u32 *intmask)
++{
++	struct sdhci_host *host = mmc_priv(mmc);
++	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
++	struct sdhci_msm_host *msm_host = pltfm_host->priv;
++
++	/* host registers only while the controller clocks are running */
++	*hw = 0xdead0000ULL << 32;
++	if (atomic_read(&msm_host->controller_clock)) {
++		u32 vs = readl_relaxed(host->ioaddr + CORE_VENDOR_SPEC);
++		u8 hc = sdhci_readb(host, SDHCI_HOST_CONTROL);
++		u16 c2 = sdhci_readw(host, SDHCI_HOST_CONTROL2);
++		u16 cc = sdhci_readw(host, SDHCI_CLOCK_CONTROL);
++
++		*hw = ((u64)(vs & 0xffffff) << 40) | ((u64)hc << 32) |
++			((u64)c2 << 16) | cc;
++	}
++	*g1 = 0;
++	*g2 = 0;
++	if (ew96_gcc_sdcc2) {
++		*g1 = ((u64)readl_relaxed(ew96_gcc_sdcc2 + 0x10) << 32) |
++			readl_relaxed(ew96_gcc_sdcc2 + 0x14);
++		*g2 = (u64)readl_relaxed(ew96_gcc_sdcc2 + 0x04) << 32;
++	}
++	if (ew96_gcc_pll0)
++		*g2 |= readl_relaxed(ew96_gcc_pll0);
++	*intmask = host->kexec_err_intmask;
++}
++
+ static int sdhci_msm_probe(struct platform_device *pdev)
+ {
+ 	struct sdhci_host *host;
+@@ -4482,6 +4531,11 @@
+ 	}
+ 
+ 	sdhci_msm_cmdq_init(host, pdev);
++	if (!(host->mmc->caps & MMC_CAP_NONREMOVABLE)) {
++		ew96_gcc_sdcc2 = ioremap(0x314000, 0x30);
++		ew96_gcc_pll0 = ioremap(0x300000, 0x10);
++		mmc_kexec_sdt_snap = sdhci_msm_ew96_snap;
++	}
+ 	trace_stage = 14;
+ 	boot_marker_trace(trace_idx, ((unsigned long)trace_stage << 32));
+ 	ret = sdhci_add_host(host);
+@@ -4665,6 +4719,8 @@
+ 	ktime_t start = ktime_get();
+ 	int ret;
+ 
++	ew96_rt_susp++;
++	sdhci_msm_ew96_cnt(host);
+ 	if (host->mmc->card && mmc_card_sdio(host->mmc->card))
+ 		goto defer_disable_host_irq;
+ 
+@@ -4715,6 +4771,8 @@
+ 					mmc_hostname(host->mmc), ret);
+ 	}
+ skip_ice_resume:
++	ew96_rt_res++;
++	sdhci_msm_ew96_cnt(host);
+ 	if (host->mmc->card && mmc_card_sdio(host->mmc->card))
+ 		goto defer_enable_host_irq;
+ 
+--- a/include/linux/boot_marker.h
++++ b/include/linux/boot_marker.h
+@@ -43,6 +43,7 @@
+ void boot_marker_probe(const char *dev, const char *drv, unsigned long phase);
+ void boot_marker_log(const char *text, unsigned int len, unsigned long long ts_nsec);
+ void boot_marker_trace(unsigned int idx, unsigned long val);
++void boot_marker_sdt(unsigned int idx, unsigned long val);
+ #else
+ static inline void boot_marker_init(void) { }
+ static inline void boot_marker(unsigned int step) { }
+@@ -50,6 +51,7 @@
+ static inline void boot_marker_probe(const char *dev, const char *drv, unsigned long phase) { }
+ static inline void boot_marker_log(const char *text, unsigned int len, unsigned long long ts_nsec) { }
+ static inline void boot_marker_trace(unsigned int idx, unsigned long val) { }
++static inline void boot_marker_sdt(unsigned int idx, unsigned long val) { }
+ #endif
+ #endif /* !__ASSEMBLY__ */
+ 
+--- a/include/linux/mmc/host.h
++++ b/include/linux/mmc/host.h
+@@ -857,4 +857,8 @@
+ 		host->retune_now = 1;
+ }
+ 
++/* EW96: host register snapshot for the SD data-path trace */
++extern void (*mmc_kexec_sdt_snap)(struct mmc_host *host, u64 *hw,
++				  u64 *g1, u64 *g2, u32 *intmask);
++
+ #endif /* LINUX_MMC_HOST_H */
+--- a/include/linux/mmc/sdhci.h
++++ b/include/linux/mmc/sdhci.h
+@@ -310,6 +310,8 @@
+ 	ktime_t reset_wa_t; /* time when the reset workaround is applied */
+ 	int reset_wa_cnt; /* total number of times workaround is used */
+ 
++	u32 kexec_err_intmask;	/* EW96: last error interrupt status */
++
+ 	unsigned long private[0] ____cacheline_aligned;
+ };
+ #endif /* LINUX_MMC_SDHCI_H */

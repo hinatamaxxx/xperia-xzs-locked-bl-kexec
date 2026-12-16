@@ -1,0 +1,120 @@
+--- a/drivers/mmc/host/sdhci-msm.c
++++ b/drivers/mmc/host/sdhci-msm.c
+@@ -21,6 +21,7 @@
+  */
+ 
+ #include <linux/module.h>
++#include <linux/boot_marker.h>
+ #include <linux/mmc/host.h>
+ #include <linux/mmc/card.h>
+ #include <linux/mmc/sdio_func.h>
+@@ -3959,6 +3960,14 @@
+ 	struct resource *tlmm_memres = NULL;
+ 	void __iomem *tlmm_mem;
+ 	unsigned long flags;
++	unsigned int trace_idx = 8;
++	unsigned int trace_stage = 1;
++
++	if (!strncmp(dev_name(&pdev->dev), "7464900", 7))
++		trace_idx = 9;
++	else if (!strncmp(dev_name(&pdev->dev), "74a4900", 7))
++		trace_idx = 10;
++	boot_marker_trace(trace_idx, ((unsigned long)trace_stage << 32));
+ 
+ 	pr_debug("%s: Enter %s\n", dev_name(&pdev->dev), __func__);
+ 	msm_host = devm_kzalloc(&pdev->dev, sizeof(struct sdhci_msm_host),
+@@ -3979,9 +3988,14 @@
+ 	pltfm_host->priv = msm_host;
+ 	msm_host->mmc = host->mmc;
+ 	msm_host->pdev = pdev;
++	trace_stage = 2;
++	boot_marker_trace(trace_idx, ((unsigned long)trace_stage << 32));
+ 
+ 	/* get the ice device vops if present */
+ 	ret = sdhci_msm_ice_get_dev(host);
++	trace_stage = 3;
++	boot_marker_trace(trace_idx, ((unsigned long)trace_stage << 32) |
++			  (u32)ret);
+ 	if (ret == -EPROBE_DEFER) {
+@@ -4040,6 +4054,8 @@
+ 		dev_err(&pdev->dev, "No device tree node\n");
+ 		goto pltfm_free;
+ 	}
++	trace_stage = 4;
++	boot_marker_trace(trace_idx, ((unsigned long)trace_stage << 32));
+ 
+ 	/* Setup Clocks */
+@@ -4054,6 +4070,8 @@
+ 		if (ret)
+ 			goto pltfm_free;
+ 	}
++	trace_stage = 5;
++	boot_marker_trace(trace_idx, ((unsigned long)trace_stage << 32));
+ 
+ 	/* Setup main peripheral bus clock */
+@@ -4063,6 +4081,8 @@
+ 			goto bus_clk_disable;
+ 	}
+ 	atomic_set(&msm_host->controller_clock, 1);
++	trace_stage = 6;
++	boot_marker_trace(trace_idx, ((unsigned long)trace_stage << 32));
+@@ -4105,6 +4125,8 @@
+ 	msm_host->clk_rate = sdhci_msm_get_min_clock(host);
+ 	atomic_set(&msm_host->clks_on, 1);
++	trace_stage = 7;
++	boot_marker_trace(trace_idx, ((unsigned long)trace_stage << 32));
+@@ -4121,6 +4143,8 @@
+ 		if (ret)
+ 			goto ff_clk_disable;
+ 	}
++	trace_stage = 8;
++	boot_marker_trace(trace_idx, ((unsigned long)trace_stage << 32));
+@@ -4132,6 +4156,8 @@
+ 				  sdhci_msm_bus_work);
+ 	sdhci_msm_bus_voting(host, 1);
++	trace_stage = 9;
++	boot_marker_trace(trace_idx, ((unsigned long)trace_stage << 32));
+@@ -4139,6 +4165,8 @@
+ 		dev_err(&pdev->dev, "Regulator setup failed (%d)\n", ret);
+ 		goto bus_unregister;
+ 	}
++	trace_stage = 10;
++	boot_marker_trace(trace_idx, ((unsigned long)trace_stage << 32));
+@@ -4215,6 +4243,8 @@
+ 	 */
+ 	mb();
++	trace_stage = 11;
++	boot_marker_trace(trace_idx, ((unsigned long)trace_stage << 32));
+@@ -4274,6 +4304,8 @@
+ 	/* Enable pwr irq interrupts */
+ 	writel_relaxed(INT_MASK, (msm_host->core_mem + CORE_PWRCTL_MASK));
++	trace_stage = 12;
++	boot_marker_trace(trace_idx, ((unsigned long)trace_stage << 32));
+@@ -4351,6 +4383,8 @@
+ 			msm_host->pdata->uim2_gpio);
+ 	}
++	trace_stage = 13;
++	boot_marker_trace(trace_idx, ((unsigned long)trace_stage << 32));
+@@ -4390,11 +4424,15 @@
+ 	sdhci_msm_cmdq_init(host, pdev);
++	trace_stage = 14;
++	boot_marker_trace(trace_idx, ((unsigned long)trace_stage << 32));
+ 	ret = sdhci_add_host(host);
+ 	if (ret) {
+ 		dev_err(&pdev->dev, "Add host failed (%d)\n", ret);
+ 		goto free_cd_gpio;
+ 	}
++	trace_stage = 15;
++	boot_marker_trace(trace_idx, ((unsigned long)trace_stage << 32));
+@@ -4436,6 +4474,7 @@
+ 	}
+ 	/* Successful initialization */
++	trace_stage = 16;
+ 	goto out;
+@@ -4473,6 +4512,8 @@
+ 	devm_kfree(&pdev->dev, msm_host);
+ out:
++	boot_marker_trace(trace_idx, ((unsigned long)trace_stage << 32) |
++			  (u32)ret);
+ 	pr_debug("%s: Exit %s\n", dev_name(&pdev->dev), __func__);
+ 	return ret;
