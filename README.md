@@ -1,3 +1,5 @@
+<p align="right"><strong>日本語</strong> | <a href="README.en.md">English</a></p>
+
 # xperia-xzs-locked-bl-kexec
 
 **ブートローダー未解除（Locked Bootloader / SoftBank 602SO）の Xperia XZs (MSM8996) 上で、`kexec` を使ってカスタムカーネル・LineageOS 18.1（SD ext4）・独自 Linux OS（[Kurogane OS](../kurogane-os) 等）を RAM / microSD 上から起動するための基盤リポジトリ**
