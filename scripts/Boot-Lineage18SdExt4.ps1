@@ -13,7 +13,6 @@ $ErrorActionPreference = 'Stop'
 $adb = $AdbPath
 $repoDir = $ArtifactsDir
 $remoteDir = '/data/local/tmp/kexec_rom_boot'
-$markerScript = Join-Path $repoDir 'work\kexec-bisect\phase-d\runner\Invoke-DMarkerStep-windows.ps1'
 
 $env:XZS_KEXEC_DEVICE_SERIAL = (& $adb get-serialno).Trim()
 if (-not $env:XZS_KEXEC_DEVICE_SERIAL) { throw 'No ADB device connected.' }
@@ -207,7 +206,7 @@ if ($StayInLineage11 -and $seen11) {
     exit 0
 }
 
-Write-Output "=== WAIT FOR STOCK, THEN READING E12 PMSG DIAGNOSTIC ==="
+Write-Output "=== CLEANUP & WAIT FOR STOCK ==="
 $ErrorActionPreference = 'SilentlyContinue'
 & $adb shell "rm -rf $remoteDir" | Out-Null
 for ($i = 0; $i -lt 60; $i++) {
@@ -216,7 +215,3 @@ for ($i = 0; $i -lt 60; $i++) {
     Start-Sleep 2
 }
 $ErrorActionPreference = 'Stop'
-if ([string]::IsNullOrEmpty($env:XZS_KEXEC_DEVICE_SERIAL)) {
-    $env:XZS_KEXEC_DEVICE_SERIAL = (& $adb get-serialno 2>$null | Out-String).Trim()
-}
-& powershell -NoProfile -ExecutionPolicy Bypass -File $markerScript -Mode Read -Label E12

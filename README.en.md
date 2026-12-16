@@ -18,6 +18,7 @@
 - `patches/sdhci-msm-kexec-pmsg-trace.patch` — `sdhci-msm` kexec diagnostic pmsg tracing patch
 - `custom-rom/src/kexec-init.c` — Minimal init that mounts and boots LineageOS 18.1 from an ext4 image on microSD
 - `scripts/Boot-Lineage18SdExt4.ps1` — Windows PowerShell launcher (temp-root -> `kexec` -> SD LineageOS 18.1)
+- `docs/TECHNICAL-OVERVIEW.en.md` — **Technical & Code Walkthrough** (boot flow diagram + file-by-file breakdown of `kexec_drv.c`, `relocate_kernel.S`, SDHCI patches, and `kexec-init.c`)
 - `docs/2026-11-25-lineage18-sd-kexec.md` — Full hardware bring-up log and trial-by-trial engineering record
 
 ---

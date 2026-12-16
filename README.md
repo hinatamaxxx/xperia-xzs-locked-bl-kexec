@@ -2,7 +2,7 @@
 
 # xperia-xzs-locked-bl-kexec
 
-**ブートローダー未解除（Locked Bootloader / SoftBank 602SO）の Xperia XZs (MSM8996) 上で、`kexec` を使ってカスタムカーネル・LineageOS 18.1（SD ext4）・独自 Linux OS（[Kurogane OS](../kurogane-os) 等）を RAM / microSD 上から起動するための基盤リポジトリ**
+**ブートローダー未解除（Locked Bootloader / SoftBank 602SO）の Xperia XZs (MSM8996) 上で、`kexec` を使ってカスタムカーネル・LineageOS 18.1（SD ext4）・独自 Linux OS（[Kurogane OS](https://github.com/hinatamaxxx/kurogane-os) 等）を RAM / microSD 上から起動するための基盤リポジトリ**
 
 > **ステータス / スタンス**
 > 実機（602SO / Android 8.0.0 `41.3.D.1.199`）で kexec によるカスタムカーネル＆カスタム ROM / 専用 DAP OS 起動まで動作確認できたため、技術記録・パッチ・起動ツールを整理して公開しました。
@@ -18,6 +18,7 @@
 - `patches/sdhci-msm-kexec-pmsg-trace.patch` — kexec 時の `sdhci-msm` 診断トレースパッチ
 - `custom-rom/src/kexec-init.c` — SD カード上 ext4 ループバックから LineageOS 18.1 を起動する軽量 init
 - `scripts/Boot-Lineage18SdExt4.ps1` — ストック Android 8.0.0 から一時 root → `kexec` で SD 上のカスタム ROM を起動する Windows PowerShell スクリプト
+- `docs/TECHNICAL-OVERVIEW.md` — **技術・コード完全解説**（ブートフロー図・`kexec_drv.c` / `relocate_kernel.S` / SDHCI パッチ / `kexec-init.c` の詳細コード解説）
 - `docs/2026-11-25-lineage18-sd-kexec.md` — 602SO で Locked BL のまま LineageOS 18.1 を SD 起動するまでの実機検証・技術記録
 
 ---
@@ -26,7 +27,7 @@
 
 1. **本リポジトリ (`xperia-xzs-locked-bl-kexec`)**（GPL-2.0）
    - ブートローダー未解除 602SO で `kexec` 起動を実現するカーネルモジュール・カーネルパッチ・カスタム ROM 起動基盤
-2. **`kurogane-os`**（MIT）
+2. **[`kurogane-os`](https://github.com/hinatamaxxx/kurogane-os)**（MIT）
    - 本基盤上で動作するゼロ Android・96kHz/24-bit 専用高音質 DAP OS（Kurogane OS）
 
 ---
